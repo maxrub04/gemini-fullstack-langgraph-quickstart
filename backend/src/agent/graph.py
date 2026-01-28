@@ -1,4 +1,5 @@
 import os
+import json
 
 from agent.tools_and_schemas import SearchQueryList, Reflection
 from dotenv import load_dotenv
@@ -7,7 +8,7 @@ from langgraph.types import Send
 from langgraph.graph import StateGraph
 from langgraph.graph import START, END
 from langchain_core.runnables import RunnableConfig
-from google.genai import Client
+from langchain_groq import ChatGroq
 
 from agent.state import (
     OverallState,
@@ -23,29 +24,67 @@ from agent.prompts import (
     reflection_instructions,
     answer_instructions,
 )
-from langchain_google_genai import ChatGoogleGenerativeAI
 from agent.utils import (
-    get_citations,
     get_research_topic,
-    insert_citation_markers,
-    resolve_urls,
+    format_search_results,
 )
 
 load_dotenv()
 
-if os.getenv("GEMINI_API_KEY") is None:
-    raise ValueError("GEMINI_API_KEY is not set")
+if os.getenv("GROQ_API_KEY") is None:
+    raise ValueError("GROQ_API_KEY is not set")
 
-# Used for Google Search API
-genai_client = Client(api_key=os.getenv("GEMINI_API_KEY"))
+# Import web search functionality
+try:
+    from langchain_community.tools import DuckDuckGoSearchResults
 
+    search = DuckDuckGoSearchResults()
+except ImportError:
+    try:
+        from duckduckgo_search import DDGS
+
+
+        class SimpleDDGSearch:
+            def run(self, query):
+                try:
+                    ddgs = DDGS()
+                    results = ddgs.text(query, max_results=5)
+                    return "\n\n".join(
+                        [f"Title: {r['title']}\nSnippet: {r['body']}\nURL: {r['href']}" for r in results])
+                except Exception as e:
+                    return f"Search error: {e}"
+
+
+        search = SimpleDDGSearch()
+    except ImportError:
+        print("Warning: DuckDuckGo search not available, web search will be limited")
+        search = None
+
+
+
+def parse_json_response(response_text: str, model_class):
+    """Helper function to parse JSON from LLM response"""
+    try:
+        # Try to find JSON in code blocks
+        if "```json" in response_text:
+            json_str = response_text.split("```json")[1].split("```")[0].strip()
+        elif "```" in response_text:
+            json_str = response_text.split("```")[1].split("```")[0].strip()
+        else:
+            json_str = response_text.strip()
+
+        data = json.loads(json_str)
+        return model_class(**data)
+    except Exception as e:
+        print(f"Error parsing JSON: {e}")
+        print(f"Response text: {response_text}")
+        raise
 
 # Nodes
 def generate_query(state: OverallState, config: RunnableConfig) -> QueryGenerationState:
     """LangGraph node that generates search queries based on the User's question.
 
-    Uses Gemini 2.0 Flash to create an optimized search queries for web research based on
-    the User's question.
+    Uses Groq Llama 3.3 to create optimized search queries for web research..
 
     Args:
         state: Current graph state containing the User's question
@@ -60,12 +99,12 @@ def generate_query(state: OverallState, config: RunnableConfig) -> QueryGenerati
     if state.get("initial_search_query_count") is None:
         state["initial_search_query_count"] = configurable.number_of_initial_queries
 
-    # init Gemini 2.0 Flash
-    llm = ChatGoogleGenerativeAI(
+    # init Groq with Llama 3.3
+    llm = ChatGroq(
         model=configurable.query_generator_model,
         temperature=1.0,
         max_retries=2,
-        api_key=os.getenv("GEMINI_API_KEY"),
+        api_key=os.getenv("GROQ_API_KEY"),
     )
     structured_llm = llm.with_structured_output(SearchQueryList)
 
@@ -106,28 +145,41 @@ def web_research(state: WebSearchState, config: RunnableConfig) -> OverallState:
     """
     # Configure
     configurable = Configuration.from_runnable_config(config)
-    formatted_prompt = web_searcher_instructions.format(
-        current_date=get_current_date(),
-        research_topic=state["search_query"],
+    # Perform web search
+    search_query = state["search_query"]
+    if search:
+        try:
+            search_results = search.run(search_query)
+        except Exception as e:
+            print(f"Search error: {e}")
+            search_results = f"Unable to perform search for: {search_query}"
+    else:
+        search_results = f"Search not available for: {search_query}"
+
+            # Use Groq to analyze and summarize the search results
+    llm = ChatGroq(
+        model=configurable.query_generator_model,
+        temperature=0,
+        api_key=os.getenv("GROQ_API_KEY"),
     )
 
+    formatted_prompt = web_searcher_instructions.format(
+        current_date=get_current_date(),
+        research_topic=search_query,
+    )
+
+    analysis_prompt = f"{formatted_prompt}\n\nSearch Results:\n{search_results}\n\nProvide a summary with inline citations in format [Source-{state['id']}-N]."
+
     # Uses the google genai client as the langchain client doesn't return grounding metadata
-    response = genai_client.models.generate_content(
-        model=configurable.query_generator_model,
-        contents=formatted_prompt,
-        config={
-            "tools": [{"google_search": {}}],
-            "temperature": 0,
-        },
-    )
+    response = llm.invoke(analysis_prompt)
+    modified_text = response.content
     # resolve the urls to short urls for saving tokens and time
-    resolved_urls = resolve_urls(
-        response.candidates[0].grounding_metadata.grounding_chunks, state["id"]
-    )
     # Gets the citations and adds them to the generated text
-    citations = get_citations(response, resolved_urls)
-    modified_text = insert_citation_markers(response.text, citations)
-    sources_gathered = [item for citation in citations for item in citation["segments"]]
+    sources_gathered = [{
+        "query": search_query,
+        "id": state["id"],
+        "summary": modified_text[:200]  # First 200 chars as preview
+    }]
 
     return {
         "sources_gathered": sources_gathered,
@@ -162,12 +214,12 @@ def reflection(state: OverallState, config: RunnableConfig) -> ReflectionState:
         research_topic=get_research_topic(state["messages"]),
         summaries="\n\n---\n\n".join(state["web_research_result"]),
     )
-    # init Reasoning Model
-    llm = ChatGoogleGenerativeAI(
+    # init Groq Llama 3.3
+    llm = ChatGroq(
         model=reasoning_model,
         temperature=1.0,
         max_retries=2,
-        api_key=os.getenv("GEMINI_API_KEY"),
+        api_key=os.getenv("GROQ_API_KEY"),
     )
     result = llm.with_structured_output(Reflection).invoke(formatted_prompt)
 
@@ -241,27 +293,18 @@ def finalize_answer(state: OverallState, config: RunnableConfig):
         summaries="\n---\n\n".join(state["web_research_result"]),
     )
 
-    # init Reasoning Model, default to Gemini 2.5 Flash
-    llm = ChatGoogleGenerativeAI(
+    # init Groq Llama 3.3
+    llm = ChatGroq(
         model=reasoning_model,
         temperature=0,
         max_retries=2,
-        api_key=os.getenv("GEMINI_API_KEY"),
+        api_key=os.getenv("GROQ_API_KEY"),
     )
     result = llm.invoke(formatted_prompt)
 
-    # Replace the short urls with the original urls and add all used urls to the sources_gathered
-    unique_sources = []
-    for source in state["sources_gathered"]:
-        if source["short_url"] in result.content:
-            result.content = result.content.replace(
-                source["short_url"], source["value"]
-            )
-            unique_sources.append(source)
-
     return {
         "messages": [AIMessage(content=result.content)],
-        "sources_gathered": unique_sources,
+        "sources_gathered": state["sources_gathered"],
     }
 
 
